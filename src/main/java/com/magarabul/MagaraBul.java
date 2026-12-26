@@ -20,6 +20,15 @@ import java.util.BitSet;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.List;
+import net.minecraft.world.level.Level;
+import net.minecraft.client.server.IntegratedServer;
+import net.minecraft.server.level.ServerPlayer;
+import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
+import net.fabricmc.fabric.api.client.rendering.v1.level.LevelRenderEvents;
+import net.minecraft.gizmos.GizmoStyle;
+import net.minecraft.gizmos.Gizmos;
+import net.minecraft.world.phys.AABB;
+import net.minecraft.world.level.block.Block;
 
 public class MagaraBul implements ClientModInitializer {
     private static final int STEP = 2;          // her 2 blokta bir örnek
@@ -33,9 +42,52 @@ public class MagaraBul implements ClientModInitializer {
         Cave(int size, BlockPos pos) { this.size = size; this.pos = pos; }
     }
 
+    private static final List<BlockPos> lastTargets = new ArrayList<>(); // son listedeki yerler
+
+    private record Ore(BlockPos pos, int color) {}
+
+    private boolean showOres = false;
+    private int ticks = 0;
+    private List<Ore> ores = new ArrayList<>();
+
     @Override
     public void onInitializeClient() {
+        ClientTickEvents.END_CLIENT_TICK.register(mc -> {
+            if (showOres && ticks++ % 20 == 0) findOres(mc); // saniyede bir tara
+        });
+        LevelRenderEvents.BEFORE_GIZMOS.register(context -> {
+            if (!showOres) return;
+            for (Ore ore : ores) {
+                Gizmos.cuboid(new AABB(ore.pos()), GizmoStyle.stroke(ore.color())).setAlwaysOnTop();
+            }
+        });
+
         ClientCommandRegistrationCallback.EVENT.register((dispatcher, ctx) -> {
+            dispatcher.register(ClientCommands.literal("git")
+                // /git 1 -> son listedeki 1. yer
+                .then(ClientCommands.argument("x", IntegerArgumentType.integer())
+                    .executes(c -> {
+                        int n = IntegerArgumentType.getInteger(c, "x");
+                        if (n < 1 || n > lastTargets.size()) {
+                            c.getSource().sendFeedback(Component.literal("Önce /magara veya /elmas yaz, sonra listedeki numarayı kullan."));
+                            return 0;
+                        }
+                        return teleport(c.getSource(), lastTargets.get(n - 1));
+                    })
+                    // /git x y z -> koordinata
+                    .then(ClientCommands.argument("y", IntegerArgumentType.integer())
+                        .then(ClientCommands.argument("z", IntegerArgumentType.integer())
+                            .executes(c -> teleport(c.getSource(), new BlockPos(
+                                IntegerArgumentType.getInteger(c, "x"),
+                                IntegerArgumentType.getInteger(c, "y"),
+                                IntegerArgumentType.getInteger(c, "z"))))))));
+            dispatcher.register(ClientCommands.literal("maden").executes(c -> {
+                showOres = !showOres;
+                ticks = 0;
+                ores = new ArrayList<>();
+                c.getSource().sendFeedback(Component.literal(showOres ? "§aMadenler gösteriliyor" : "§cMadenler gizlendi"));
+                return 1;
+            }));
             for (String name : new String[] {"magara", "elmas"}) {
                 boolean diamond = name.equals("elmas");
                 dispatcher.register(ClientCommands.literal(name)
@@ -137,10 +189,12 @@ public class MagaraBul implements ClientModInitializer {
         }
 
         caves.sort(Comparator.<Cave>comparingInt(c -> diamond ? c.diamonds : c.size).reversed());
+        lastTargets.clear();
         source.sendFeedback(Component.literal(diamond ? "§bElmaslı mağaralar (koordinat elmasın yeri):" : "§aBulunan büyük mağaralar:"));
         for (int n = 0; n < Math.min(5, caves.size()); n++) {
             Cave c = caves.get(n);
             BlockPos t = diamond ? c.diamondPos : c.pos;
+            lastTargets.add(t);
             int dx = t.getX() - me.getX();
             int dz = t.getZ() - me.getZ();
             String dir = (dz < 0 ? "kuzey " : "güney ") + Math.abs(dz) + ", "
@@ -190,5 +244,78 @@ public class MagaraBul implements ClientModInitializer {
                     if (cave != null) return cave;
                 }
         return null;
+    }
+
+    private void findOres(Minecraft mc) {
+        ClientLevel level = mc.level;
+        if (level == null || mc.player == null) return;
+
+        BlockPos me = mc.player.blockPosition();
+        List<Ore> found = new ArrayList<>();
+        for (BlockPos p : BlockPos.betweenClosed(me.offset(-32, -32, -32), me.offset(32, 32, 32))) {
+            int color = oreColor(level.getBlockState(p).getBlock());
+            if (color != 0) found.add(new Ore(p.immutable(), color));
+        }
+        // kasmasın diye en yakın 500 tanesi
+        found.sort(Comparator.comparingDouble((Ore o) -> o.pos().distSqr(me)));
+        ores = found.size() > 500 ? new ArrayList<>(found.subList(0, 500)) : found;
+    }
+
+    private static int oreColor(Block b) {
+        if (b == Blocks.DIAMOND_ORE || b == Blocks.DEEPSLATE_DIAMOND_ORE) return 0xFF33FFFF;
+        if (b == Blocks.IRON_ORE || b == Blocks.DEEPSLATE_IRON_ORE) return 0xFFFFB38A;
+        if (b == Blocks.GOLD_ORE || b == Blocks.DEEPSLATE_GOLD_ORE) return 0xFFFFD700;
+        if (b == Blocks.COAL_ORE || b == Blocks.DEEPSLATE_COAL_ORE) return 0xFF777777;
+        if (b == Blocks.COPPER_ORE || b == Blocks.DEEPSLATE_COPPER_ORE) return 0xFFFF7F27;
+        if (b == Blocks.REDSTONE_ORE || b == Blocks.DEEPSLATE_REDSTONE_ORE) return 0xFFFF2222;
+        if (b == Blocks.LAPIS_ORE || b == Blocks.DEEPSLATE_LAPIS_ORE) return 0xFF3355FF;
+        if (b == Blocks.EMERALD_ORE || b == Blocks.DEEPSLATE_EMERALD_ORE) return 0xFF22FF55;
+        if (b == Blocks.ANCIENT_DEBRIS) return 0xFFAA55FF;
+        return 0;
+    }
+
+    // tek oyunculuda direkt, sunucuda /tp komutuyla (yetki gerekir)
+    private static int teleport(FabricClientCommandSource source, BlockPos target) {
+        Minecraft mc = Minecraft.getInstance();
+        IntegratedServer server = mc.getSingleplayerServer();
+        if (mc.player == null || mc.level == null) return 0;
+        if (server == null) {
+            BlockPos safe = safeSpot(mc.level, target);
+            if (safe == null) {
+                source.sendFeedback(Component.literal("§cGüvenli yer bulamadım ya da orası çok uzak (yüklenmemiş)."));
+                return 0;
+            }
+            mc.player.connection.sendCommand("tp @s " + (safe.getX() + 0.5) + " " + safe.getY() + " " + (safe.getZ() + 0.5));
+            return 1;
+        }
+        var id = mc.player.getUUID();
+        server.execute(() -> {
+            ServerPlayer player = server.getPlayerList().getPlayer(id);
+            if (player == null) return;
+            BlockPos safe = safeSpot(player.level(), target);
+            if (safe != null) {
+                player.teleportTo(safe.getX() + 0.5, safe.getY(), safe.getZ() + 0.5);
+                player.resetFallDistance();
+            }
+            String msg = safe != null ? "§aIşınlandın!" : "§cOrada güvenli bir yer bulamadım.";
+            mc.execute(() -> source.sendFeedback(Component.literal(msg)));
+        });
+        return 1;
+    }
+
+    // hedefe en yakın, altı sağlam ve iki blok boşluğu olan yer (lav ve suya atmaz)
+    private static BlockPos safeSpot(Level level, BlockPos target) {
+        BlockPos best = null;
+        double bestDist = Double.MAX_VALUE;
+        for (BlockPos p : BlockPos.betweenClosed(target.offset(-4, -60, -4), target.offset(4, 5, 4))) {
+            double dist = p.distSqr(target);
+            if (dist >= bestDist) continue;
+            BlockState floor = level.getBlockState(p.below());
+            if (floor.isAir() || !floor.getFluidState().isEmpty() || floor.is(Blocks.MAGMA_BLOCK)) continue;
+            if (!level.getBlockState(p).isAir() || !level.getBlockState(p.above()).isAir()) continue;
+            best = p.immutable();
+            bestDist = dist;
+        }
+        return best;
     }
 }
