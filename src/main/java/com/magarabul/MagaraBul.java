@@ -9,30 +9,44 @@ import net.minecraft.client.Minecraft;
 import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.core.BlockPos;
 import net.minecraft.network.chat.Component;
+import net.minecraft.world.level.block.Blocks;
+import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.core.Direction;
 import net.minecraft.world.level.levelgen.Heightmap;
 
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.BitSet;
 import java.util.Comparator;
+import java.util.HashMap;
 import java.util.List;
 
 public class MagaraBul implements ClientModInitializer {
     private static final int STEP = 2;          // her 2 blokta bir örnek
     private static final int MIN_BLOKS = 4000;  // "büyük mağara" sınırı
 
-    private record Cave(int size, BlockPos pos) {}
+    private static final class Cave {
+        final int size;
+        final BlockPos pos;
+        int diamonds;
+        BlockPos diamondPos;
+        Cave(int size, BlockPos pos) { this.size = size; this.pos = pos; }
+    }
 
     @Override
     public void onInitializeClient() {
-        ClientCommandRegistrationCallback.EVENT.register((dispatcher, ctx) ->
-            dispatcher.register(ClientCommands.literal("magara")
-                .executes(c -> scan(c.getSource(), 6))
-                .then(ClientCommands.argument("chunk", IntegerArgumentType.integer(1, 10))
-                    .executes(c -> scan(c.getSource(), IntegerArgumentType.getInteger(c, "chunk"))))));
+        ClientCommandRegistrationCallback.EVENT.register((dispatcher, ctx) -> {
+            for (String name : new String[] {"magara", "elmas"}) {
+                boolean diamond = name.equals("elmas");
+                dispatcher.register(ClientCommands.literal(name)
+                    .executes(c -> scan(c.getSource(), 6, diamond))
+                    .then(ClientCommands.argument("chunk", IntegerArgumentType.integer(1, 10))
+                        .executes(c -> scan(c.getSource(), IntegerArgumentType.getInteger(c, "chunk"), diamond))));
+            }
+        });
     }
 
-    private static int scan(FabricClientCommandSource source, int radius) {
+    private static int scan(FabricClientCommandSource source, int radius, boolean diamond) {
         Minecraft mc = Minecraft.getInstance();
         ClientLevel level = mc.level;
         if (level == null || mc.player == null) return 0;
@@ -62,6 +76,7 @@ public class MagaraBul implements ClientModInitializer {
         }
 
         List<Cave> caves = new ArrayList<>();
+        HashMap<Integer, Cave> cells = new HashMap<>(); // hava noktası -> mağara
         int[] queue = new int[1024];
         for (int start = air.nextSetBit(0); start >= 0; start = air.nextSetBit(start + 1)) {
             int head = 0, tail = 0;
@@ -103,26 +118,77 @@ public class MagaraBul implements ClientModInitializer {
                     point = new BlockPos(x0 + i * STEP, y0 + j * STEP, z0 + k * STEP);
                 }
             }
-            caves.add(new Cave(size, point));
+            Cave cave = new Cave(size, point);
+            caves.add(cave);
+            if (diamond) {
+                for (int q = 0; q < tail; q++) cells.put(queue[q], cave);
+            }
+        }
+
+        if (diamond) {
+            findDiamonds(level, cells, x0, y0, z0, w, h);
+            caves.removeIf(c -> c.diamonds == 0);
         }
 
         if (caves.isEmpty()) {
-            source.sendFeedback(Component.literal("Yakında büyük mağara yok. Biraz ilerleyip tekrar dene."));
+            source.sendFeedback(Component.literal(diamond ? "Yakında elmaslı büyük mağara yok. Biraz ilerleyip tekrar dene."
+                        : "Yakında büyük mağara yok. Biraz ilerleyip tekrar dene."));
             return 0;
         }
 
-        caves.sort(Comparator.comparingInt(Cave::size).reversed());
-        source.sendFeedback(Component.literal("§aBulunan büyük mağaralar:"));
+        caves.sort(Comparator.<Cave>comparingInt(c -> diamond ? c.diamonds : c.size).reversed());
+        source.sendFeedback(Component.literal(diamond ? "§bElmaslı mağaralar (koordinat elmasın yeri):" : "§aBulunan büyük mağaralar:"));
         for (int n = 0; n < Math.min(5, caves.size()); n++) {
             Cave c = caves.get(n);
-            int dx = c.pos().getX() - me.getX();
-            int dz = c.pos().getZ() - me.getZ();
+            BlockPos t = diamond ? c.diamondPos : c.pos;
+            int dx = t.getX() - me.getX();
+            int dz = t.getZ() - me.getZ();
             String dir = (dz < 0 ? "kuzey " : "güney ") + Math.abs(dz) + ", "
                        + (dx > 0 ? "doğu " : "batı ") + Math.abs(dx);
             source.sendFeedback(Component.literal(
-                (n + 1) + ") §eX " + c.pos().getX() + " Y " + c.pos().getY() + " Z " + c.pos().getZ()
-                + "§r  ~" + c.size() + " blok  (" + dir + ")"));
+                (n + 1) + ") §eX " + t.getX() + " Y " + t.getY() + " Z " + t.getZ()
+                + "§r  ~" + c.size + " blok" + (diamond ? ", §b" + c.diamonds + " elmas§r" : "") + "  (" + dir + ")"));
         }
         return 1;
+    }
+
+    // mağara duvarında açıkta duran elmasları say (elmas sadece Y 16 altında çıkar)
+    private static void findDiamonds(ClientLevel level, HashMap<Integer, Cave> cells,
+                                     int x0, int y0, int z0, int w, int h) {
+        BlockPos.MutableBlockPos p = new BlockPos.MutableBlockPos();
+        for (int x = x0; x < x0 + w * STEP; x++) {
+            for (int z = z0; z < z0 + w * STEP; z++) {
+                if (!level.getChunkSource().hasChunk(x >> 4, z >> 4)) continue;
+                for (int y = y0; y <= 16; y++) {
+                    BlockState state = level.getBlockState(p.set(x, y, z));
+                    if (!state.is(Blocks.DIAMOND_ORE) && !state.is(Blocks.DEEPSLATE_DIAMOND_ORE)) continue;
+
+                    BlockPos ore = p.immutable();
+                    for (Direction d : Direction.values()) {
+                        BlockPos side = ore.relative(d);
+                        if (!level.getBlockState(side).isAir()) continue;
+                        Cave cave = nearCave(cells, side, x0, y0, z0, w, h);
+                        if (cave != null) {
+                            cave.diamonds++;
+                            cave.diamondPos = ore;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private static Cave nearCave(HashMap<Integer, Cave> cells, BlockPos pos,
+                                 int x0, int y0, int z0, int w, int h) {
+        int i = (pos.getX() - x0) / STEP, j = (pos.getY() - y0) / STEP, k = (pos.getZ() - z0) / STEP;
+        for (int a = i - 1; a <= i + 1; a++)
+            for (int b = j - 1; b <= j + 1; b++)
+                for (int c = k - 1; c <= k + 1; c++) {
+                    if (a < 0 || b < 0 || c < 0 || a >= w || b >= h || c >= w) continue;
+                    Cave cave = cells.get((b * w + c) * w + a);
+                    if (cave != null) return cave;
+                }
+        return null;
     }
 }
